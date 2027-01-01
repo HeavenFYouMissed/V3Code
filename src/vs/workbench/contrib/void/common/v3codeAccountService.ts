@@ -726,7 +726,7 @@ class V3CodeAccountService extends Disposable implements IV3CodeAccountService {
 			const kept = parseSignInLock(this.storageService.get(SIGN_IN_LOCK_KEY, StorageScope.APPLICATION));
 			const lock = kept && Date.now() - kept.createdAt < SIGN_IN_LOCK_TTL_MS / 2 ? kept : await createSignInLock();
 			this.storageService.store(SIGN_IN_LOCK_KEY, JSON.stringify(lock), StorageScope.APPLICATION, StorageTarget.MACHINE);
-			target = lockedHandoffPath(EDITOR_HANDOFF_PATH, lock);
+			target = lockedHandoffPath(EDITOR_HANDOFF_PATH, lock, tier);
 		}
 		await this.openerService.open(URI.parse(this.buildLoginUrl(tier, target)));
 	}
@@ -862,9 +862,8 @@ class V3CodeAccountService extends Disposable implements IV3CodeAccountService {
 		if (!trimmed) {
 			return false;
 		}
-		// Only a callback for the sign-in this editor started opens (v3codeSignInLock.ts). A
-		// callback with no state comes from the hub's old page; the hub decides whether that
-		// old road is still open.
+		// Only a callback for the sign-in this editor started opens (v3codeSignInLock.ts), with
+		// its state; one without a state is a link this editor didn't start, and is ignored.
 		const lock = checkSignInLock(parseSignInLock(this.storageService.get(SIGN_IN_LOCK_KEY, StorageScope.APPLICATION)), state ?? null);
 		if (lock.kind === 'refused') {
 			this.logService.warn('[v3code-account] sign-in link was not started in this editor; ignored');
@@ -875,7 +874,7 @@ class V3CodeAccountService extends Disposable implements IV3CodeAccountService {
 				type: 'POST',
 				url: `${this.hubApiUrl}/api/editor/exchange`,
 				headers: { 'Content-Type': 'application/json' },
-				data: JSON.stringify(lock.kind === 'locked' ? { code: trimmed, code_verifier: lock.verifier } : { code: trimmed }),
+				data: JSON.stringify({ code: trimmed, code_verifier: lock.verifier }),
 				callSite: 'v3code.account.exchange',
 			}, CancellationToken.None);
 

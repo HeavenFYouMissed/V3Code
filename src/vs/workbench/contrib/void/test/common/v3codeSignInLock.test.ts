@@ -21,6 +21,10 @@ suite('V3Code sign-in lock', () => {
 		assert.strictEqual(path.searchParams.get('code_challenge'), lock.challenge);
 		assert.strictEqual(path.searchParams.get('state'), lock.state);
 		assert.ok(!path.search.includes(lock.verifier));
+		assert.strictEqual(path.searchParams.get('tier'), null);
+		const withTier = new URL(lockedHandoffPath('/editor/handoff', lock, 'pro'), 'https://x.invalid');
+		assert.strictEqual(withTier.searchParams.get('tier'), 'pro', 'a plan card keeps its checkout after sign-in');
+		assert.strictEqual(withTier.searchParams.get('state'), lock.state);
 	});
 
 	test('a callback opens only with the state this editor made', async () => {
@@ -29,7 +33,7 @@ suite('V3Code sign-in lock', () => {
 		assert.deepStrictEqual(checkSignInLock(lock, 'someone-elses-state', 2000), { kind: 'refused' });
 		assert.deepStrictEqual(checkSignInLock(undefined, lock.state, 2000), { kind: 'refused' });
 		assert.deepStrictEqual(checkSignInLock(lock, lock.state, 1000 + SIGN_IN_LOCK_TTL_MS + 1), { kind: 'refused' });
-		assert.deepStrictEqual(checkSignInLock(lock, null, 2000), { kind: 'unlocked' });
+		assert.deepStrictEqual(checkSignInLock(lock, null, 2000), { kind: 'refused' }, 'a link with no state was not started here');
 		assert.deepStrictEqual(parseSignInLock(JSON.stringify(lock)), lock);
 		assert.strictEqual(parseSignInLock('{bad'), undefined);
 	});

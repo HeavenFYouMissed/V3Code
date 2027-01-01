@@ -47,21 +47,29 @@ export async function createSignInLock(now: number = Date.now()): Promise<IV3Cod
 	return { verifier, challenge: await s256Challenge(verifier), state: randomPart(24), createdAt: now };
 }
 
-/** The hub hand-off path with the lock on it (the web keeps it through login and sign-up). */
-export function lockedHandoffPath(handoffPath: string, lock: IV3CodeSignInLock): string {
+/**
+ * The hub hand-off path with the lock on it (the web keeps it through login and sign-up). A plan card's tier goes
+ * in the path too: the login page adds `tier` to `next` only when `next` is the bare hand-off, so without it a
+ * signed-out Upgrade lost its checkout after sign-in (hub apps/web/src/app/login/page.tsx).
+ */
+export function lockedHandoffPath(handoffPath: string, lock: IV3CodeSignInLock, tier?: string): string {
 	const q = new URLSearchParams({ code_challenge: lock.challenge, state: lock.state });
+	if (tier) { q.set('tier', tier); }
 	return `${handoffPath}?${q.toString()}`;
 }
 
 export type SignInLockCheck =
 	| { readonly kind: 'locked'; readonly verifier: string }
-	/** The hub's old page (no state on the callback): the hub decides whether its old road is still open. */
-	| { readonly kind: 'unlocked' }
 	| { readonly kind: 'refused' };
 
-/** What to do with a callback's state, given the sign-in this editor started (if any). */
+/**
+ * What to do with a callback's state, given the sign-in this editor started (if any). A callback with no state is
+ * refused too: this editor always puts a lock on its sign-in, and the hub's page gives the state back whenever the
+ * link had one, so a callback without it is a link this editor didn't start (while the hub still mints plain codes
+ * for older editors, EDITOR_LEGACY_HANDOFF, such a link could sign this editor into somebody else's account).
+ */
 export function checkSignInLock(pending: IV3CodeSignInLock | undefined, state: string | null, now: number = Date.now()): SignInLockCheck {
-	if (!state) { return { kind: 'unlocked' }; }
+	if (!state) { return { kind: 'refused' }; }
 	if (!pending || now - pending.createdAt > SIGN_IN_LOCK_TTL_MS || pending.state !== state) { return { kind: 'refused' }; }
 	return { kind: 'locked', verifier: pending.verifier };
 }
