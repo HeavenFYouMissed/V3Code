@@ -12,7 +12,7 @@
  * After the user signs in on the web, the hub handoff page deep-links back into the
  * desktop app via the `v3code://` protocol (product.json `urlProtocol: "v3code"`):
  *
- *   v3code://auth/callback?code=<one-time-code>   — sign-in handoff
+ *   v3code://auth/callback?code=<one-time-code>&state=<state>   — sign-in handoff
  *   v3code://billing/complete                     — checkout finished; reconcile entitlement now
  *
  * VS Code's IURLService routes those URLs to every registered IURLHandler. This handler
@@ -107,7 +107,11 @@ class V3CodeAuthUrlHandler extends Disposable implements IWorkbenchContribution,
 			return false;
 		}
 
-		const code = new URLSearchParams(uri.query).get('code');
+		const query = new URLSearchParams(uri.query);
+		const code = query.get('code');
+		// The state this editor put on its sign-in link (v3codeSignInLock.ts); a link it did not
+		// start is refused, so nobody can sign this editor into their own account with a link.
+		const state = query.get('state');
 		if (!code) {
 			this.notificationService.notify({
 				severity: Severity.Error,
@@ -117,14 +121,14 @@ class V3CodeAuthUrlHandler extends Disposable implements IWorkbenchContribution,
 			return true; // We claimed the route even though it was malformed.
 		}
 
-		await this._completeSignInWithFeedback(code);
+		await this._completeSignInWithFeedback(code, state);
 		return true;
 	}
 
-	private async _completeSignInWithFeedback(code: string): Promise<void> {
+	private async _completeSignInWithFeedback(code: string, state: string | null): Promise<void> {
 		// Bound the exchange and give failure a retry path — the one-time code may already be
 		// spent on a retry, so the recovery action restarts the sign-in flow, not the exchange.
-		const exchange = this.accountService.completeSignIn(code);
+		const exchange = this.accountService.completeSignIn(code, state);
 		const raced = await raceTimeout(exchange, SIGN_IN_EXCHANGE_TIMEOUT_MS);
 		if (raced === true) {
 			this._notifySignedIn();

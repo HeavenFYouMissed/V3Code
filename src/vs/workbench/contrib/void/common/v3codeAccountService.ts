@@ -18,7 +18,9 @@
  *      short-lived one-time code and deep-links back into the editor via the
  *      `v3code://auth/callback?code=<code>` protocol URL (handled by
  *      v3codeAuthUrlHandler and forwarded to completeSignIn).
- *   3. completeSignIn(code) exchanges the code at `${hubApiUrl}/api/editor/exchange`
+ *      The link carries this editor's PKCE lock and state (v3codeSignInLock.ts).
+ *   3. completeSignIn(code, state) checks the state is this editor's and exchanges the code
+ *      with its verifier at `${hubApiUrl}/api/editor/exchange`
  *      for a Supabase access token, stores it in ISecretStorageService, and calls
  *      refreshFromHub().
  *   4. refreshFromHub() reads `/api/profile` + `/api/billing/status` with the bearer
@@ -47,6 +49,7 @@ import { asJson, IRequestService } from '../../../../platform/request/common/req
 import { ISecretStorageService } from '../../../../platform/secrets/common/secrets.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
 import { HostedInferenceOverride } from './sendLLMMessageTypes.js';
+import { checkSignInLock, createSignInLock, lockedHandoffPath, parseSignInLock, SIGN_IN_LOCK_TTL_MS } from './v3codeSignInLock.js';
 
 /** Chrome-V brand mark — guest / no-photo fallback (never green/purple letter blobs). */
 const V3_CHROME_AVATAR_URL = FileAccess.asBrowserUri(
@@ -203,7 +206,7 @@ export interface IV3CodeAccountService {
 	 * `v3code://auth/callback` deep-link for a session, then refresh from the hub.
 	 * Resolves to true when a session was established.
 	 */
-	completeSignIn(code: string): Promise<boolean>;
+	completeSignIn(code: string, state?: string | null): Promise<boolean>;
 	/** Re-read profile + entitlements from the hub using the stored token. */
 	refreshFromHub(): Promise<void>;
 
@@ -277,6 +280,8 @@ const CACHED_STATE_KEY = 'v3code.account.cachedState';
 // and Supabase answers a reuse by revoking the whole family, so a sibling that rotated
 // this recently is assumed to hold the only live token.
 const ROTATION_STAMP_KEY = 'v3code.account.lastRotationAt';
+/** The sign-in this editor started and waits for (v3codeSignInLock.ts). */
+const SIGN_IN_LOCK_KEY = 'v3code.account.pendingSignIn';
 const ROTATION_QUIET_MS = 15 * 1000;
 // How long a hosted send trusts "the session is dead" before probing the network again.
 const HOSTED_REFRESH_REJECT_COOLDOWN_MS = 30 * 1000;
@@ -710,12 +715,28 @@ class V3CodeAccountService extends Disposable implements IV3CodeAccountService {
 		return url.toString();
 	}
 
+	/**
+	 * Open the web login. When it ends on the editor hand-off, the link carries this editor's
+	 * lock (v3codeSignInLock.ts): a started sign-in that is still fresh is reused, so a second
+	 * click does not refuse the first browser tab's callback.
+	 */
+	private async _openSignIn(tier?: V3CodePlanTier, next?: string): Promise<void> {
+		let target = next;
+		if (!target) {
+			const kept = parseSignInLock(this.storageService.get(SIGN_IN_LOCK_KEY, StorageScope.APPLICATION));
+			const lock = kept && Date.now() - kept.createdAt < SIGN_IN_LOCK_TTL_MS / 2 ? kept : await createSignInLock();
+			this.storageService.store(SIGN_IN_LOCK_KEY, JSON.stringify(lock), StorageScope.APPLICATION, StorageTarget.MACHINE);
+			target = lockedHandoffPath(EDITOR_HANDOFF_PATH, lock);
+		}
+		await this.openerService.open(URI.parse(this.buildLoginUrl(tier, target)));
+	}
+
 	manageAccount(): void {
 		if (this._state.status === 'signedIn') {
 			void this.openerService.open(URI.parse(`${this.hubWebOrigin}/account`));
 			return;
 		}
-		void this.openerService.open(URI.parse(this.buildLoginUrl()));
+		void this._openSignIn();
 	}
 
 	openOverageSettings(): void {
@@ -724,7 +745,7 @@ class V3CodeAccountService extends Disposable implements IV3CodeAccountService {
 			void this.openerService.open(URI.parse(`${this.hubWebOrigin}/account?focus=overage`));
 			return;
 		}
-		void this.openerService.open(URI.parse(this.buildLoginUrl()));
+		void this._openSignIn();
 	}
 
 	isPlanCreditExhausted(): boolean {
@@ -747,7 +768,7 @@ class V3CodeAccountService extends Disposable implements IV3CodeAccountService {
 	}
 
 	signIn(): void {
-		void this.openerService.open(URI.parse(this.buildLoginUrl()));
+		void this._openSignIn();
 	}
 
 	openPlans(tier?: V3CodePlanTier): void {
@@ -765,7 +786,7 @@ class V3CodeAccountService extends Disposable implements IV3CodeAccountService {
 			if (tier) { dest.searchParams.set('tier', tier); }
 			next = dest.pathname + dest.search;
 		}
-		void this.openerService.open(URI.parse(this.buildLoginUrl(tier, next)));
+		void this._openSignIn(tier, next);
 		// The purchase completes in the browser with nothing to tell the editor — without this
 		// watch the app said "Free" for up to the 10-minute reconcile after the customer paid.
 		this.beginPurchaseActivationWatch();
@@ -836,9 +857,17 @@ class V3CodeAccountService extends Disposable implements IV3CodeAccountService {
 		}
 	}
 
-	async completeSignIn(code: string): Promise<boolean> {
+	async completeSignIn(code: string, state?: string | null): Promise<boolean> {
 		const trimmed = code?.trim();
 		if (!trimmed) {
+			return false;
+		}
+		// Only a callback for the sign-in this editor started opens (v3codeSignInLock.ts). A
+		// callback with no state comes from the hub's old page; the hub decides whether that
+		// old road is still open.
+		const lock = checkSignInLock(parseSignInLock(this.storageService.get(SIGN_IN_LOCK_KEY, StorageScope.APPLICATION)), state ?? null);
+		if (lock.kind === 'refused') {
+			this.logService.warn('[v3code-account] sign-in link was not started in this editor; ignored');
 			return false;
 		}
 		try {
@@ -846,7 +875,7 @@ class V3CodeAccountService extends Disposable implements IV3CodeAccountService {
 				type: 'POST',
 				url: `${this.hubApiUrl}/api/editor/exchange`,
 				headers: { 'Content-Type': 'application/json' },
-				data: JSON.stringify({ code: trimmed }),
+				data: JSON.stringify(lock.kind === 'locked' ? { code: trimmed, code_verifier: lock.verifier } : { code: trimmed }),
 				callSite: 'v3code.account.exchange',
 			}, CancellationToken.None);
 
@@ -857,6 +886,7 @@ class V3CodeAccountService extends Disposable implements IV3CodeAccountService {
 				return false;
 			}
 
+			this.storageService.remove(SIGN_IN_LOCK_KEY, StorageScope.APPLICATION);
 			await this._storeTokens(token, body?.refresh_token);
 			await this.refreshFromHub();
 			return this._state.status === 'signedIn';
